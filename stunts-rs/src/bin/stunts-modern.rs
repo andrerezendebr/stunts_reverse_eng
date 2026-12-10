@@ -1,7 +1,13 @@
 //! Modern GPU frontend. Resource readers and verified DOS kernels are shared.
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+#[path = "stunts-modern/audio.rs"]
+mod audio;
+#[path = "stunts-modern/cockpit.rs"]
+mod cockpit;
 #[path = "stunts-modern/gpu.rs"]
 mod gpu;
+#[path = "stunts-modern/preview.rs"]
+mod preview;
 use eframe::egui;
 use std::{
     path::PathBuf,
@@ -17,6 +23,20 @@ enum Screen {
     Pause,
     Controls,
 }
+fn camera_toggle_requested(screen: Screen, events: &[egui::Event]) -> bool {
+    matches!(screen, Screen::Racing | Screen::Pause)
+        && events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::C,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        })
+}
 struct Options {
     root: PathBuf,
     track: String,
@@ -27,6 +47,7 @@ struct Options {
     report: Option<PathBuf>,
     smoke: bool,
     time_of_day: Option<f32>,
+    cockpit: bool,
 }
 impl Options {
     fn parse() -> Result<Self, String> {
@@ -57,6 +78,7 @@ impl Options {
             report: value("--report").map(PathBuf::from),
             smoke: args.iter().any(|a| a == "--smoke"),
             time_of_day,
+            cockpit: args.iter().any(|a| a == "--cockpit"),
         })
     }
 }
@@ -72,8 +94,12 @@ struct App {
     screen: Screen,
     race: Option<Session>,
     gpu: gpu::Gpu,
+    track_preview: Option<(usize, Result<egui::TextureHandle, String>)>,
     error: Option<String>,
     lighting: bool,
+    cockpit: bool,
+    dashboard: Option<cockpit::Cockpit>,
+    audio: audio::Audio,
     previous: Instant,
     accumulator: Duration,
     frames: usize,
@@ -106,6 +132,8 @@ impl App {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let mut app = Self {
+            cockpit: options.cockpit,
+            dashboard: None,
             options,
             catalog,
             track,
@@ -113,8 +141,10 @@ impl App {
             screen: Screen::Main,
             race: None,
             gpu,
+            track_preview: None,
             error: None,
             lighting: true,
+            audio: audio::Audio::new(),
             previous: Instant::now(),
             accumulator: Duration::ZERO,
             frames: 0,
@@ -129,8 +159,14 @@ impl App {
     }
     fn start(&mut self) -> Result<(), String> {
         let race = Session::load(&self.options.root, &self.catalog, self.track, self.car)?;
+        let dashboard =
+            cockpit::Cockpit::load(&self.options.root, &self.catalog.cars[self.car].file)?;
         self.gpu.load(&race);
+        self.gpu.reset_clock();
+        self.audio.reset();
+        self.audio.observe(&race.world);
         self.race = Some(race);
+        self.dashboard = Some(dashboard);
         self.screen = Screen::Racing;
         self.accumulator = Duration::ZERO;
         self.previous = Instant::now();
@@ -169,7 +205,46 @@ impl App {
                         ui.selectable_value(&mut self.car, i, &c.name);
                     }
                 });
-            left.add_space(20.0);
+            left.add_space(15.0);
+            left.label("Time of day");
+            let mut custom_time = self.options.time_of_day.is_some();
+            egui::ComboBox::from_id_salt("time_of_day")
+                .selected_text(if custom_time {
+                    "Custom time"
+                } else {
+                    "Computer time"
+                })
+                .width(280.0)
+                .show_ui(left, |ui| {
+                    ui.selectable_value(&mut custom_time, false, "Computer time");
+                    ui.selectable_value(&mut custom_time, true, "Custom time");
+                });
+            if custom_time {
+                let hour = self.options.time_of_day.get_or_insert(12.0);
+                let total_minutes = ((*hour * 60.0).round() as u32).min(1439);
+                let mut hours = total_minutes / 60;
+                let mut minutes = total_minutes % 60;
+                left.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut hours)
+                            .range(0..=23)
+                            .prefix("Hour: "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut minutes)
+                            .range(0..=59)
+                            .prefix("Min: "),
+                    );
+                });
+                // Keep fractional CLI hours until the user edits the controls.
+                if hours * 60 + minutes != total_minutes {
+                    *hour = hours as f32 + minutes as f32 / 60.0;
+                }
+                left.small("The day/night cycle advances from this time.");
+            } else {
+                self.options.time_of_day = None;
+            }
+            left.add_space(15.0);
             if left
                 .add_sized([280.0, 42.0], egui::Button::new("Start race"))
                 .clicked()
@@ -192,31 +267,33 @@ impl App {
             }
             left.add_space(12.0);
             left.checkbox(&mut self.lighting, "Directional lighting");
+            left.add(egui::Slider::new(&mut self.audio.volume, 0.0..=1.0).text("Volume"));
+            left.checkbox(&mut self.audio.muted, "Mute (M)");
+            left.small(self.audio.status());
             let right = &mut columns[1];
             right.label(&self.catalog.tracks[self.track].name);
-            let size = right.available_width().min(300.0);
-            let (rect, _) = right.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-            let track = Track::parse(&self.catalog.tracks[self.track].bytes).unwrap();
-            let step = size / 30.0;
-            for y in 0..30 {
-                for x in 0..30 {
-                    let id = track.element(x, y).unwrap();
-                    let terrain = track.terrain(x, y).unwrap();
-                    let color = if id != 0 && id < 0xfd {
-                        egui::Color32::LIGHT_GRAY
-                    } else if terrain == 1 {
-                        egui::Color32::from_rgb(40, 100, 150)
-                    } else {
-                        egui::Color32::from_rgb(40, 80, 55)
-                    };
-                    right.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            rect.min + egui::vec2(x as f32 * step, y as f32 * step),
-                            egui::vec2(step - 0.5, step - 0.5),
-                        ),
-                        0.0,
-                        color,
-                    );
+            if self.track_preview.as_ref().map(|p| p.0) != Some(self.track) {
+                let preview = Track::parse(&self.catalog.tracks[self.track].bytes)
+                    .and_then(|track| stunts_rs::scene::Scene::load(&self.options.root, &track))
+                    .map(|scene| {
+                        ctx.load_texture(
+                            "track_preview",
+                            preview::image(&scene),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                self.track_preview = Some((self.track, preview));
+            }
+            let size = right
+                .available_width()
+                .min(right.available_height() - 45.0)
+                .clamp(1.0, 520.0);
+            match &self.track_preview.as_ref().unwrap().1 {
+                Ok(texture) => {
+                    right.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(size, size)));
+                }
+                Err(error) => {
+                    right.colored_label(egui::Color32::LIGHT_RED, error);
                 }
             }
             right.label(format!(
@@ -238,7 +315,7 @@ impl App {
         self.finished = true;
         if let Some(path) = &self.options.report {
             let text = format!(
-                "status={}\nadapter={}\nframes={}\ntrack={}\ncar={}\nscene_triangles={}\n",
+                "status={}\nadapter={}\nframes={}\ntrack={}\ncar={}\nscene_triangles={}\naudio={}\n",
                 if self.outcome.lock().unwrap().error.is_none() {
                     "ok"
                 } else {
@@ -251,7 +328,8 @@ impl App {
                 self.race
                     .as_ref()
                     .map(|r| r.scene.triangles.len())
-                    .unwrap_or(0)
+                    .unwrap_or(0),
+                self.audio.status()
             );
             if let Err(e) = write_new(path, text.as_bytes()) {
                 self.outcome.lock().unwrap().error = Some(e);
@@ -283,6 +361,13 @@ impl eframe::App for App {
             }
             self.finish(ctx);
             return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+            self.audio.muted = !self.audio.muted;
+        }
+        let mut drive_input = 0;
+        if ctx.input(|i| camera_toggle_requested(self.screen, &i.events)) {
+            self.cockpit = !self.cockpit;
         }
         let previous_screen = self.screen;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -316,8 +401,10 @@ impl eframe::App for App {
             if self.options.smoke {
                 input = 1;
             }
+            drive_input = input;
             if let Some(race) = self.race.as_mut() {
                 if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                    self.audio.reset();
                     if let Err(e) = race.reset() {
                         self.error = Some(e);
                     }
@@ -328,6 +415,7 @@ impl eframe::App for App {
                         self.screen = Screen::Pause;
                         break;
                     }
+                    self.audio.observe(&race.world);
                     self.accumulator -= Duration::from_millis(50);
                 }
             }
@@ -344,7 +432,9 @@ impl eframe::App for App {
                     "S / Down: brake",
                     "A / Left and D / Right: steer",
                     "R: reset car",
+                    "C: cockpit / external camera (original dashboard)",
                     "Escape: pause / resume",
+                    "H: horn    M: mute / unmute",
                     "Use the mouse to select tracks, cars and menu options.",
                 ] {
                     ui.label(text);
@@ -356,20 +446,37 @@ impl eframe::App for App {
             Screen::Racing | Screen::Pause => {
                 if let Some(race) = &self.race {
                     let size = ui.available_size();
+                    // Original DOS pixels were displayed at 4:3.
+                    let view_size = if self.cockpit {
+                        egui::vec2(
+                            size.x.min(size.y * 4.0 / 3.0),
+                            size.y.min(size.x * 3.0 / 4.0),
+                        )
+                    } else {
+                        size
+                    };
                     let dpi = ctx.pixels_per_point();
                     self.gpu.render(
                         &race.world,
-                        [(size.x * dpi) as u32, (size.y * dpi) as u32],
+                        [(view_size.x * dpi) as u32, (view_size.y * dpi) as u32],
                         self.lighting,
                         self.options.time_of_day,
+                        self.cockpit,
                     );
                     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+                    let rect = egui::Rect::from_center_size(rect.center(), view_size);
                     ui.painter().image(
                         self.gpu.texture,
                         rect,
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
+                    if self.cockpit {
+                        if let Some(dashboard) = &mut self.dashboard {
+                            dashboard.paint(ui, rect, &race.world);
+                        }
+                    }
                 }
             }
         });
@@ -390,6 +497,16 @@ impl eframe::App for App {
                         if ui.button("Pause").clicked() {
                             self.screen = Screen::Pause;
                             self.accumulator = Duration::ZERO;
+                        }
+                        if ui
+                            .button(if self.cockpit {
+                                "External camera (C)"
+                            } else {
+                                "Original cockpit (C)"
+                            })
+                            .clicked()
+                        {
+                            self.cockpit = !self.cockpit;
                         }
                     });
                 });
@@ -412,6 +529,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         if let Some(race) = self.race.as_mut() {
+                            self.audio.reset();
                             match race.reset() {
                                 Ok(()) => self.screen = Screen::Racing,
                                 Err(e) => self.error = Some(e),
@@ -430,11 +548,20 @@ impl eframe::App for App {
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    ui.add(egui::Slider::new(&mut self.audio.volume, 0.0..=1.0).text("Volume"));
+                    ui.checkbox(&mut self.audio.muted, "Mute (M)");
+                    ui.small(self.audio.status());
                     if let Some(e) = &self.error {
                         ui.colored_label(egui::Color32::LIGHT_RED, e);
                     }
                 });
         }
+        self.audio.update(
+            self.race.as_ref().map(|r| &r.world),
+            drive_input,
+            self.screen == Screen::Racing,
+            ctx.input(|i| i.key_down(egui::Key::H)),
+        );
         self.frames += 1;
         if self.options.frames.is_some_and(|n| self.frames >= n) && !self.capture_requested {
             if self.options.screenshot.is_some() {
@@ -499,5 +626,45 @@ fn main() {
         }
         eprintln!("{message}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn c_switches_camera_once_per_press_only_during_a_race() {
+        let press = |pressed, repeat| egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::C),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(camera_toggle_requested(
+            Screen::Racing,
+            &[press(true, false)]
+        ));
+        assert!(camera_toggle_requested(
+            Screen::Pause,
+            &[press(true, false)]
+        ));
+        assert!(!camera_toggle_requested(
+            Screen::Main,
+            &[press(true, false)]
+        ));
+        assert!(!camera_toggle_requested(
+            Screen::Controls,
+            &[press(true, false)]
+        ));
+        assert!(!camera_toggle_requested(
+            Screen::Racing,
+            &[press(true, true)]
+        ));
+        assert!(!camera_toggle_requested(
+            Screen::Racing,
+            &[press(false, false)]
+        ));
+        assert!(!camera_toggle_requested(Screen::Racing, &[]));
     }
 }

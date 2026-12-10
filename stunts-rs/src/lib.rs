@@ -6,6 +6,7 @@
 //! at runtime; optional Python CPU oracles are development tools only.
 pub mod car;
 pub mod compression;
+pub mod dashboard;
 pub mod drivetrain;
 pub mod executable;
 pub mod fixed;
@@ -23,5 +24,6 @@ pub mod shape;
 pub mod simulation;
 mod sine_table;
 pub mod steering;
+mod stunt;
 pub mod track;
 pub mod trig;

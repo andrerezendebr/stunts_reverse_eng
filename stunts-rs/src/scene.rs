@@ -1,6 +1,7 @@
 //! Original scene metadata and meshes with experimental triangle-based contacts.
 //! The metadata is extracted from the original MCGA image; contact queries here
 //! are new geometry code, not the original build_track_object/plane solver.
+use crate::stunt as v;
 use crate::{compression, matrix, prototype::TILE, resource::Archive, shape::Shape, track::Track};
 use std::path::Path;
 const DATA: &[u8; 3740] = include_bytes!("scene_metadata.bin");
@@ -68,16 +69,40 @@ pub fn hillroad(terrain: u8, element: u8) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Appearance {
+    Plain = 0,
+    Grass = 1,
+    Foliage = 2,
+    Bark = 3,
+    TreeFoliage = 4,
+    TreeBark = 5,
+    Asphalt = 6,
+    Facade = 7,
+    Roof = 8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Triangle {
     pub points: [[f32; 3]; 3],
     pub color: u32,
+    pub appearance: Appearance,
     pub surface: u8,
     pub solid: bool,
 }
 pub struct Scene {
     pub triangles: Vec<Triangle>,
     buckets: Vec<Vec<usize>>,
+    stunt_normals: Vec<Option<[[f32; 3]; 3]>>,
+    corkscrews: Vec<([f32; 3], [f32; 3], [f32; 3])>,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoadContact {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub surface: u8,
+    pub stunt: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
@@ -124,6 +149,8 @@ impl Scene {
         let mut scene = Self {
             triangles: Vec::new(),
             buckets: vec![Vec::new(); 900],
+            stunt_normals: Vec::new(),
+            corkscrews: Vec::new(),
         };
         for y in 0..30 {
             for x in 0..30 {
@@ -153,6 +180,7 @@ impl Scene {
                     scene.triangles.push(Triangle {
                         points,
                         color: 0x498147,
+                        appearance: Appearance::Grass,
                         surface: 0,
                         solid: true,
                     });
@@ -186,10 +214,17 @@ impl Scene {
     }
 
     fn place(&mut self, shapes: &[Shape], meta: Object, origin: [f32; 3], ground: bool) {
+        let first = self.triangles.len();
         let Some(shape) = shapes.get(meta.shape) else {
             return;
         };
         let rotation = matrix::rotation_y(meta.angle);
+        let cork = shape_id(meta.shape) == Some(*b"vcor");
+        if cork {
+            let x = matrix::transform(&rotation, &[1024, 0, 0]).map(|x| x as f32 / 1024.0);
+            let z = matrix::transform(&rotation, &[0, 0, 1024]).map(|x| x as f32 / 1024.0);
+            self.corkscrews.push((origin, x, z));
+        }
         let vertices: Vec<_> = shape
             .vertices
             .iter()
@@ -224,23 +259,248 @@ impl Scene {
             } else {
                 0
             };
+            let appearance = match shape_id(meta.shape).as_ref() {
+                Some(b"tree") => {
+                    if matches!(material, 98 | 99) {
+                        Appearance::TreeBark
+                    } else {
+                        Appearance::TreeFoliage
+                    }
+                }
+                Some(b"palm" | b"zpal") => {
+                    if matches!(material, 108 | 109) {
+                        Appearance::Bark
+                    } else {
+                        Appearance::Foliage
+                    }
+                }
+                Some(b"cact") => Appearance::Foliage,
+                Some(
+                    b"offi" | b"zoff" | b"barn" | b"zbrn" | b"gass" | b"zgas" | b"rest" | b"zres",
+                ) => Appearance::Facade,
+                _ if matches!(material, 19 | 20 | 22 | 23) => Appearance::Asphalt,
+                _ if matches!(material, 101..=110 | 127 | 128) => Appearance::Grass,
+                _ => Appearance::Plain,
+            };
+            let tint = match appearance {
+                Appearance::Foliage | Appearance::TreeFoliage => 0x3e7433,
+                Appearance::Bark | Appearance::TreeBark => 0x795337,
+                _ => color(material),
+            };
             for i in 1..primitive.indices.len() - 1 {
                 let points = [
                     vertices[primitive.indices[0] as usize],
                     vertices[primitive.indices[i] as usize],
                     vertices[primitive.indices[i + 1] as usize],
                 ];
+                let appearance = if appearance == Appearance::Facade {
+                    let a = points[0];
+                    let b = points[1];
+                    let c = points[2];
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let n = [
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0],
+                    ];
+                    if n[1].abs() > n[0].hypot(n[2]) * 0.7 {
+                        Appearance::Roof
+                    } else {
+                        appearance
+                    }
+                } else {
+                    appearance
+                };
                 self.triangles.push(Triangle {
                     points,
-                    color: color(material),
+                    color: tint,
+                    appearance,
                     surface,
-                    solid: ground || road || !matches!(material, 21 | 24 | 27 | 30),
+                    // The corkscrew's filled end/underside polygons are visual
+                    // closures, not barriers across the drivable tube interior.
+                    solid: (ground || road || !matches!(material, 21 | 24 | 27 | 30))
+                        && (!cork || road),
                 });
+            }
+        }
+        if matches!(
+            shape_id(meta.shape).as_ref(),
+            Some(b"loop" | b"loo1" | b"vcor" | b"lco0" | b"lco1" | b"rco0" | b"rco1")
+        ) {
+            self.refine_stunt(first);
+        }
+    }
+
+    fn refine_stunt(&mut self, first: usize) {
+        let source: Vec<_> = self.triangles.drain(first..).collect();
+        self.stunt_normals.resize(first, None);
+        let face_normals: Vec<_> = source
+            .iter()
+            .map(|t| {
+                v::unit(v::cross(
+                    v::sub(t.points[1], t.points[0]),
+                    v::sub(t.points[2], t.points[0]),
+                ))
+            })
+            .collect();
+        for (index, t) in source.iter().enumerate() {
+            if t.surface == 0 {
+                self.triangles.push(t.clone());
+                self.stunt_normals.push(None);
+                continue;
+            }
+            let normals = t.points.map(|point| {
+                let mut sum = [0.0; 3];
+                for (j, other) in source.iter().enumerate() {
+                    if other.surface != 0 && other.points.contains(&point) {
+                        let mut n = face_normals[j];
+                        if v::dot(n, face_normals[index]) < 0.0 {
+                            n = v::mul(n, -1.0);
+                        }
+                        // Don't round sharp sidewalls into the driving ribbon.
+                        if v::dot(n, face_normals[index]) > 0.5 {
+                            sum = v::add(sum, n);
+                        }
+                    }
+                }
+                v::unit(sum)
+            });
+            const N: usize = 8;
+            let sample = |i: usize, j: usize| {
+                let w = [
+                    1.0 - (i + j) as f32 / N as f32,
+                    i as f32 / N as f32,
+                    j as f32 / N as f32,
+                ];
+                (
+                    v::patch(t.points, normals, w),
+                    v::unit(v::blend(normals, w)),
+                )
+            };
+            for i in 0..N {
+                for j in 0..N - i {
+                    let a = sample(i, j);
+                    let b = sample(i + 1, j);
+                    let c = sample(i, j + 1);
+                    let mut emit = |samples: [([f32; 3], [f32; 3]); 3]| {
+                        self.triangles.push(Triangle {
+                            points: samples.map(|s| s.0),
+                            ..t.clone()
+                        });
+                        self.stunt_normals.push(Some(samples.map(|s| s.1)));
+                    };
+                    emit([a, b, c]);
+                    if i + j + 1 < N {
+                        emit([b, sample(i + 1, j + 1), c]);
+                    }
+                }
             }
         }
     }
 
+    /// Local 3D support, selected by proximity and continuity of the car's up axis.
+    /// Unlike a height map, this also handles vertical and inverted road faces.
+    pub(crate) fn road_contact(
+        &self,
+        point: [f32; 3],
+        up: [f32; 3],
+        reach: f32,
+    ) -> Option<RoadContact> {
+        let mut best = reach * reach;
+        let mut result = None;
+        for i in self.nearby(point[0], point[2], 1) {
+            let t = &self.triangles[i];
+            if !t.solid || (t.surface == 0 && t.appearance != Appearance::Grass) {
+                continue;
+            }
+            // Reject distant triangles before doing the closest-point calculation.
+            if (0..3).any(|axis| {
+                let min = t
+                    .points
+                    .iter()
+                    .map(|p| p[axis])
+                    .fold(f32::INFINITY, f32::min);
+                let max = t
+                    .points
+                    .iter()
+                    .map(|p| p[axis])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                point[axis] < min - reach || point[axis] > max + reach
+            }) {
+                continue;
+            }
+            let (weights, p) = v::closest(point, t.points);
+            let smooth = self.stunt_normals.get(i).and_then(|n| *n);
+            let mut normal = smooth
+                .map(|n| v::unit(v::blend(n, weights)))
+                .unwrap_or_else(|| {
+                    v::unit(v::cross(
+                        v::sub(t.points[1], t.points[0]),
+                        v::sub(t.points[2], t.points[0]),
+                    ))
+                });
+            if v::dot(normal, up) < 0.0 {
+                normal = v::mul(normal, -1.0);
+            }
+            if v::dot(normal, up) < 0.7 {
+                continue;
+            }
+            let distance = v::sub(point, p);
+            let sideways = v::sub(distance, v::mul(normal, v::dot(distance, normal)));
+            if v::dot(sideways, sideways) > 0.02 {
+                continue;
+            }
+            // Prefer the ribbon over coincident ground at entrances and exits.
+            let score = v::dot(distance, distance)
+                + if smooth.is_some() {
+                    0.0
+                } else {
+                    reach * reach * 0.9
+                };
+            if score < best {
+                best = score;
+                result = Some(RoadContact {
+                    point: p,
+                    normal,
+                    surface: t.surface,
+                    stunt: smooth.is_some(),
+                });
+            }
+        }
+        result
+    }
+
+    /// The original vertical corkscrew is a helical tube. Its longitudinal
+    /// frame turns once over 1024 source units; use that frame to transport
+    /// the tires around the tube rather than driving into its visual end cap.
+    pub(crate) fn corkscrew_tangent(&self, point: [f32; 3], forward: [f32; 3]) -> Option<[f32; 3]> {
+        for &(origin, x, z) in &self.corkscrews {
+            let local = v::sub(point, origin);
+            let along = v::dot(local, z);
+            let across = v::dot(local, x);
+            let radius = 117.5 * SCALE;
+            if along.abs() > TILE * 0.5 + 10.0
+                || across.abs() > radius + 2.0
+                || local[1] > 2.0 * radius + 2.0
+            {
+                continue;
+            }
+            let phase = across.atan2(radius - local[1]);
+            let circumferential = v::add(v::mul(x, phase.cos()), [0.0, phase.sin(), 0.0]);
+            let direction = if v::dot(forward, z) >= 0.0 { 1.0 } else { -1.0 };
+            let progress = ((along + TILE * 0.5) / TILE).clamp(0.0, 1.0);
+            let rate = 6.0 * progress * (1.0 - progress) * std::f32::consts::TAU / TILE;
+            return Some(v::mul(
+                v::unit(v::add(v::mul(circumferential, radius * rate), z)),
+                direction,
+            ));
+        }
+        None
+    }
+
     fn index(&mut self) {
+        self.stunt_normals.resize(self.triangles.len(), None);
         for (i, t) in self.triangles.iter().enumerate() {
             let minx = t.points.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
             let maxx = t
@@ -337,6 +597,10 @@ impl Scene {
             ];
             for &i in &candidates {
                 let t = &self.triangles[i];
+                // Stunt road faces are support surfaces, including vertical ones.
+                if self.stunt_normals.get(i).is_some_and(|n| n.is_some()) {
+                    continue;
+                }
                 if !t.solid {
                     continue;
                 }
@@ -391,6 +655,81 @@ fn segment_triangle(a: [f32; 3], b: [f32; 3], t: [[f32; 3]; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stunt_meshes_have_finite_refined_geometry_and_unit_contact_normals() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        for name in [*b"loop", *b"vcor", *b"lco0", *b"rco0"] {
+            let id = (1..215)
+                .find(|&id| shape_id(object(id).unwrap().shape) == Some(name))
+                .unwrap();
+            let mut bytes = [0; 1802];
+            bytes[15 * 30 + 15] = id;
+            let scene = Scene::load(&root, &Track::parse(&bytes).unwrap()).unwrap();
+            let refined: Vec<_> = scene.stunt_normals.iter().flatten().collect();
+            assert!(refined.len() > 1000);
+            for normals in refined {
+                for normal in normals {
+                    assert!((v::dot(*normal, *normal) - 1.0).abs() < 0.001);
+                }
+            }
+            assert!(scene.triangles.iter().all(|t| t
+                .points
+                .iter()
+                .flatten()
+                .all(|n| n.is_finite())));
+        }
+    }
+    #[test]
+    fn asphalt_facades_and_roofs_have_separate_visual_materials() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        let office = (1..215)
+            .find(|&id| shape_id(object(id).unwrap().shape) == Some(*b"offi"))
+            .unwrap();
+        let mut bytes = [0; 1802];
+        bytes[15 * 30 + 15] = 4;
+        bytes[16 * 30 + 16] = office;
+        let scene = Scene::load(&root, &Track::parse(&bytes).unwrap()).unwrap();
+        for material in [Appearance::Asphalt, Appearance::Facade, Appearance::Roof] {
+            assert!(scene.triangles.iter().any(|t| t.appearance == material));
+        }
+        assert!(scene
+            .triangles
+            .iter()
+            .filter(|t| t.appearance == Appearance::Asphalt)
+            .all(|t| t.surface == 1));
+        assert_eq!(scene.contact(15.5 * TILE, 15.5 * TILE, 2.0).surface, 1);
+    }
+    #[test]
+    fn vegetation_materials_separate_grass_leaves_bark_and_road() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        for shape in [*b"tree", *b"palm"] {
+            let id = (1..215)
+                .find(|&id| shape_id(object(id).unwrap().shape) == Some(shape))
+                .unwrap();
+            let mut bytes = [0; 1802];
+            bytes[15 * 30 + 15] = id;
+            bytes[10 * 30 + 10] = 4;
+            let scene = Scene::load(&root, &Track::parse(&bytes).unwrap()).unwrap();
+            assert!(scene
+                .triangles
+                .iter()
+                .any(|t| t.appearance == Appearance::Grass));
+            assert!(scene
+                .triangles
+                .iter()
+                .any(|t| matches!(t.appearance, Appearance::Bark | Appearance::TreeBark)));
+            assert!(scene
+                .triangles
+                .iter()
+                .any(|t| matches!(t.appearance, Appearance::Foliage | Appearance::TreeFoliage)));
+            assert!(scene
+                .triangles
+                .iter()
+                .filter(|t| t.surface != 0)
+                .all(|t| matches!(t.appearance, Appearance::Plain | Appearance::Asphalt)));
+            assert_eq!(scene.contact(10.5 * TILE, 10.5 * TILE, 2.0).surface, 1);
+        }
+    }
     #[test]
     fn slope_substitution_matches_every_original_byte_pair() {
         let expected = include_bytes!("../tests/fixtures/hillroad-dos.bin");
@@ -451,11 +790,14 @@ mod tests {
         let mut scene = Scene {
             triangles: vec![],
             buckets: vec![vec![]; 900],
+            stunt_normals: vec![],
+            corkscrews: vec![],
         };
         for height in [0.0, 10.0] {
             scene.triangles.push(Triangle {
                 points: [[0.0, height, 0.0], [60.0, height, 0.0], [0.0, height, 60.0]],
                 color: 0,
+                appearance: Appearance::Plain,
                 surface: 1,
                 solid: true,
             });
@@ -463,6 +805,7 @@ mod tests {
         scene.triangles.push(Triangle {
             points: [[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [20.0, 0.0, 60.0]],
             color: 0,
+            appearance: Appearance::Plain,
             surface: 0,
             solid: true,
         });

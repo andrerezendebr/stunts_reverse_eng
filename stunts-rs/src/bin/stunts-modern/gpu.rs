@@ -1,4 +1,6 @@
-//! GPU triangle rendering. Original fixed-point simulation remains CPU-side.
+#[path = "trees.rs"]
+mod trees;
+// GPU triangle rendering. Original fixed-point simulation remains CPU-side.
 use bytemuck::{Pod, Zeroable};
 use eframe::{
     egui,
@@ -14,6 +16,8 @@ struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     color: [f32; 3],
+    material: f32,
+    uv: [f32; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -95,7 +99,7 @@ impl Gpu {
             label: Some("Stunts flat shading"),
             source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()),
         });
-        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3];
+        let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32,4=>Float32x2];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Stunts original triangle meshes"),
             layout: Some(&pipeline_layout),
@@ -215,12 +219,17 @@ impl Gpu {
             "Animated tires and rims",
         ));
     }
+    pub fn reset_clock(&mut self) {
+        self.clock = (local_seconds(), std::time::Instant::now());
+    }
+
     pub fn render(
         &mut self,
         world: &World,
         size: [u32; 2],
         lighting: bool,
         time_of_day: Option<f32>,
+        cockpit: bool,
     ) {
         let size = size.map(|n| n.clamp(1, 4096));
         if size != self.size {
@@ -238,7 +247,7 @@ impl Gpu {
                     self.texture,
                 );
         }
-        let (view_projection, model) = camera(world, size[0] as f32 / size[1] as f32);
+        let (view_projection, model) = camera_view(world, size[0] as f32 / size[1] as f32, cockpit);
         let seconds = (self.clock.0 + self.clock.1.elapsed().as_secs_f32()).rem_euclid(86400.0);
         let seconds = time_of_day
             .map(|h| h * 3600.0 + self.clock.1.elapsed().as_secs_f32())
@@ -305,11 +314,14 @@ impl Gpu {
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.pipeline);
-            for (mesh, group) in [
-                (&self.scene, &self.scene_group),
-                (&self.car, &self.car_group),
-                (&self.wheels, &self.car_group),
+            for (mesh, group, visible) in [
+                (&self.scene, &self.scene_group, true),
+                (&self.car, &self.car_group, !cockpit),
+                (&self.wheels, &self.car_group, !cockpit),
             ] {
+                if !visible {
+                    continue;
+                }
                 if let Some(mesh) = mesh {
                     pass.set_bind_group(0, group, &[]);
                     pass.set_vertex_buffer(0, mesh.buffer.slice(..));
@@ -348,19 +360,45 @@ fn targets(device: &wgpu::Device, size: [u32; 2]) -> (wgpu::Texture, wgpu::Textu
     .create_view(&Default::default());
     (color, depth)
 }
+#[cfg(test)]
 fn camera(world: &World, aspect: f32) -> (Mat4, Mat4) {
+    camera_view(world, aspect, false)
+}
+
+fn camera_view(world: &World, aspect: f32, cockpit: bool) -> (Mat4, Mat4) {
     let position = Vec3::from_array(world.position);
-    let forward = Vec3::new(world.heading.sin(), 0.0, -world.heading.cos());
-    let view = Mat4::look_at_rh(
-        position - forward * 8.0 + Vec3::Y * 2.8,
-        position + Vec3::Y * 0.6,
-        Vec3::Y,
-    );
-    let projection = Mat4::perspective_rh(50.0_f32.to_radians(), aspect, 0.1, 2500.0);
-    let model = Mat4::from_translation(position - Vec3::Y * 0.65)
-        * Mat4::from_rotation_y(-world.heading)
+    let body_rotation = Mat4::from_rotation_y(-world.heading)
         * Mat4::from_rotation_z(world.roll)
         * Mat4::from_rotation_x(-world.pitch);
+    let (forward, up) = world
+        .road_frame()
+        .map(|(f, u)| (Vec3::from_array(f), Vec3::from_array(u)))
+        .unwrap_or((
+            body_rotation.transform_vector3(-Vec3::Z),
+            body_rotation.transform_vector3(Vec3::Y),
+        ));
+    let eye = position + up * 0.55 - forward * 0.15;
+    let view = if cockpit {
+        Mat4::look_at_rh(eye, eye + forward * 50.0, up)
+    } else {
+        Mat4::look_at_rh(position - forward * 8.0 + up * 2.8, position + up * 0.6, up)
+    };
+    let mut projection = Mat4::perspective_rh(50.0_f32.to_radians(), aspect, 0.1, 2500.0);
+    if cockpit {
+        // Put the horizon in the windshield, above the restored lower panel.
+        projection.z_axis.y = -0.3;
+    }
+    let orientation = if world.road_frame().is_some() {
+        Mat4::from_cols(
+            forward.cross(up).extend(0.0),
+            up.extend(0.0),
+            (-forward).extend(0.0),
+            glam::Vec4::W,
+        )
+    } else {
+        body_rotation
+    };
+    let model = Mat4::from_translation(position - up * 0.65) * orientation;
     (projection * view, model)
 }
 fn triangle(vertices: &mut Vec<Vertex>, points: [[f32; 3]; 3], color: u32) {
@@ -379,12 +417,20 @@ fn triangle(vertices: &mut Vec<Vertex>, points: [[f32; 3]; 3], color: u32) {
             position,
             normal: normal.to_array(),
             color,
+            material: 0.0,
+            uv: [0.0; 2],
         });
     }
 }
 fn scene_vertices(session: &Session) -> Vec<Vertex> {
     let mut vertices = Vec::with_capacity(session.scene.triangles.len() * 3);
     for t in &session.scene.triangles {
+        if matches!(
+            t.appearance,
+            stunts_rs::scene::Appearance::TreeFoliage | stunts_rs::scene::Appearance::TreeBark
+        ) {
+            continue;
+        }
         // Graphics-only separation prevents coplanar grass/road/stripe fighting;
         // original geometry used for physical contacts remains unchanged.
         let lift = if !t.solid {
@@ -398,7 +444,33 @@ fn scene_vertices(session: &Session) -> Vec<Vertex> {
             p[1] += lift;
             p
         });
+        let start = vertices.len();
         triangle(&mut vertices, points, t.color);
+        for vertex in &mut vertices[start..] {
+            vertex.material = t.appearance as u8 as f32;
+        }
+    }
+    let track = stunts_rs::track::Track::parse(&session.track_bytes).unwrap();
+    for y in 0..30 {
+        for x in 0..30 {
+            let id = track.element(x, y).unwrap();
+            if id == 0 || id >= 0xfd {
+                continue;
+            }
+            if stunts_rs::scene::object(id)
+                .is_some_and(|o| stunts_rs::scene::shape_id(o.shape) == Some(*b"tree"))
+            {
+                let height = if track.terrain(x, y) == Some(6) {
+                    450.0 * stunts_rs::scene::SCALE
+                } else {
+                    0.0
+                };
+                trees::append(
+                    &mut vertices,
+                    Vec3::new((x as f32 + 0.5) * 60.0, height, (y as f32 + 0.5) * 60.0),
+                );
+            }
+        }
     }
     vertices
 }
@@ -466,8 +538,110 @@ fn wheels(session: &Session) -> Vec<Wheel> {
         })
         .collect()
 }
+// Match the experimental solver's front/rear, left/right contact order.
+fn wheel_center(wheel: &Wheel, world: &World) -> Vec3 {
+    if !wheel.rolling {
+        return wheel.center;
+    }
+    let index = if wheel.front { 0 } else { 2 } + usize::from(wheel.center.x > 0.0);
+    wheel.center + Vec3::Y * world.compression[index] * 0.35
+}
+fn rod(vertices: &mut Vec<Vertex>, a: Vec3, b: Vec3, radius: f32, color: u32) {
+    let axis = (b - a).normalize_or_zero();
+    let helper = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+    let u = axis.cross(helper).normalize_or_zero() * radius;
+    let v = axis.cross(u);
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::TAU / 8.0;
+        let next = (i + 1) as f32 * std::f32::consts::TAU / 8.0;
+        let p = u * angle.cos() + v * angle.sin();
+        let q = u * next.cos() + v * next.sin();
+        triangle(
+            vertices,
+            [(a + p).to_array(), (b + p).to_array(), (b + q).to_array()],
+            color,
+        );
+        triangle(
+            vertices,
+            [(a + p).to_array(), (b + q).to_array(), (a + q).to_array()],
+            color,
+        );
+        triangle(
+            vertices,
+            [a.to_array(), (a + q).to_array(), (a + p).to_array()],
+            color,
+        );
+        triangle(
+            vertices,
+            [b.to_array(), (b + p).to_array(), (b + q).to_array()],
+            color,
+        );
+    }
+}
+fn suspension_vertices(vertices: &mut Vec<Vertex>, wheel: &Wheel, world: &World) {
+    let side = wheel.center.x.signum();
+    let hub = wheel_center(wheel, world);
+    let steer = if wheel.front {
+        -world.front_wheel_angle()
+    } else {
+        0.0
+    };
+    let knuckle = |offset: Vec3| hub + Mat4::from_rotation_y(steer).transform_vector3(offset);
+    let inner_face = -side * wheel.width * 0.58;
+    let lower = knuckle(Vec3::new(inner_face, -wheel.radius * 0.38, 0.0));
+    let upper = knuckle(Vec3::new(inner_face, wheel.radius * 0.48, 0.0));
+    let mount = Vec3::new(wheel.center.x * 0.35, wheel.center.y, wheel.center.z);
+    // Two triangular wishbones attach to the chassis; the upright follows steering.
+    for (joint, height) in [(lower, -0.10), (upper, 0.16)] {
+        for offset in [-0.28, 0.28] {
+            rod(
+                vertices,
+                mount + Vec3::new(0.0, height, offset),
+                joint,
+                0.018,
+                0x8b929a,
+            );
+        }
+    }
+    rod(vertices, lower, upper, 0.028, 0x555e6a);
+    // A telescoping damper and coil spring connect the lower arm to a fixed tower.
+    let tower = mount + Vec3::new(side * 0.08, 0.39, 0.06);
+    for offset in [-0.14, 0.14] {
+        rod(
+            vertices,
+            mount + Vec3::new(-side * 0.06, 0.03, offset),
+            tower,
+            0.019,
+            0x59636f,
+        );
+    }
+    let bottom = lower.lerp(mount, 0.22);
+    rod(vertices, bottom, tower, 0.017, 0xc3ccd5);
+    rod(vertices, bottom.lerp(tower, 0.45), tower, 0.033, 0x424954);
+    let axis = (tower - bottom).normalize();
+    let u = axis.cross(Vec3::Z).normalize();
+    let v = axis.cross(u);
+    let coil = |i: usize| {
+        let t = i as f32 / 48.0;
+        let angle = t * std::f32::consts::TAU * 4.0;
+        bottom.lerp(tower, 0.13 + t * 0.72) + (u * angle.cos() + v * angle.sin()) * 0.052
+    };
+    for i in 0..48 {
+        rod(vertices, coil(i), coil(i + 1), 0.008, 0xd7ad44);
+    }
+    if wheel.front {
+        let tie = knuckle(Vec3::new(inner_face, 0.0, wheel.radius * 0.45));
+        rod(
+            vertices,
+            mount + Vec3::new(0.0, 0.02, 0.20),
+            tie,
+            0.013,
+            0xa5adb6,
+        );
+    }
+}
 fn wheel_transform(wheel: &Wheel, world: &World) -> Mat4 {
-    let steer = world.state.word(stunts_rs::grip::STEERING) as i16 as f32 / 240.0 * 0.48;
+    let steer = world.front_wheel_angle();
     // Use a consistent positive-X axle so both sides roll in the same direction.
     let axis = if wheel.axis.x < 0.0 {
         -wheel.axis
@@ -484,7 +658,7 @@ fn wheel_transform(wheel: &Wheel, world: &World) -> Mat4 {
     } else {
         0.0
     };
-    Mat4::from_translation(wheel.center)
+    Mat4::from_translation(wheel_center(wheel, world))
         * Mat4::from_rotation_y(turn)
         * Mat4::from_quat(Quat::from_rotation_arc(Vec3::X, axis))
         * Mat4::from_rotation_x(spin)
@@ -492,6 +666,9 @@ fn wheel_transform(wheel: &Wheel, world: &World) -> Mat4 {
 fn wheel_vertices(wheels: &[Wheel], world: &World) -> Vec<Vertex> {
     let mut vertices = Vec::new();
     for wheel in wheels {
+        if wheel.rolling {
+            suspension_vertices(&mut vertices, wheel, world);
+        }
         let transform = wheel_transform(wheel, world);
         let r = wheel.radius;
         let w = wheel.width;
@@ -565,6 +742,41 @@ fn wheel_vertices(wheels: &[Wheel], world: &World) -> Vec<Vertex> {
 mod tests {
     use super::*;
     #[test]
+    fn suspension_moves_with_each_contact_and_keeps_gpu_buffer_size_constant() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        let catalog = stunts_rs::frontend::Catalog::load(&root).unwrap();
+        for car in 0..catalog.cars.len() {
+            let mut session = Session::load(&root, &catalog, 0, car).unwrap();
+            let specs = wheels(&session);
+            let original = wheel_vertices(&specs, &session.world);
+            for index in 0..4 {
+                session.world.compression = [0.0; 4];
+                session.world.compression[index] = 0.6;
+                session
+                    .world
+                    .state
+                    .set_word(stunts_rs::grip::STEERING, (-120_i16) as u16);
+                let animated = wheel_vertices(&specs, &session.world);
+                assert_eq!(original.len(), animated.len());
+                assert!(animated.iter().all(|v| v
+                    .position
+                    .iter()
+                    .chain(&v.normal)
+                    .all(|x| x.is_finite())));
+                for wheel in &specs {
+                    let moved = wheel_center(wheel, &session.world) - wheel.center;
+                    if !wheel.rolling {
+                        assert_eq!(moved, Vec3::ZERO);
+                        continue;
+                    }
+                    let contact =
+                        if wheel.front { 0 } else { 2 } + usize::from(wheel.center.x > 0.0);
+                    assert!((moved.y - if contact == index { 0.21 } else { 0.0 }).abs() < 0.0001);
+                }
+            }
+        }
+    }
+    #[test]
     fn tires_fit_all_cars_and_follow_simulated_travel_and_steering() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
         let catalog = stunts_rs::frontend::Catalog::load(&root).unwrap();
@@ -597,7 +809,11 @@ mod tests {
                     > 0.1
             );
             assert_eq!(rear_before, wheel_transform(rear, &session.world));
-            assert!((turned.transform_point3(Vec3::ZERO) - front.center).length() < 0.0001);
+            assert!(
+                (turned.transform_point3(Vec3::ZERO) - wheel_center(front, &session.world))
+                    .length()
+                    < 0.0001
+            );
             session.reset().unwrap();
             assert_eq!(session.world.wheel_travel, 0.0);
             assert_eq!(initial, wheel_transform(front, &session.world));
@@ -636,6 +852,76 @@ mod tests {
             assert!(point.x.abs() < 0.001 && point.z > 0.0 && point.z < 1.0);
             assert!(model.is_finite());
         }
+    }
+
+    #[test]
+    fn both_cameras_follow_ordinary_road_pitch_and_banking() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        let catalog = stunts_rs::frontend::Catalog::load(&root).unwrap();
+        let mut race = Session::load(&root, &catalog, 0, 0).unwrap();
+        for (pitch, roll) in [(-0.35, 0.0), (0.3, 0.0), (-0.2, 0.3), (0.0, -0.4)] {
+            race.world.pitch = pitch;
+            race.world.roll = roll;
+            for cockpit in [false, true] {
+                let (vp, model) = camera_view(&race.world, 4.0 / 3.0, cockpit);
+                assert!(vp.is_finite() && model.is_finite());
+                let forward = model.transform_vector3(-Vec3::Z);
+                let up = model.transform_vector3(Vec3::Y);
+                assert!(forward.y.abs() > 0.1 || up.x.abs() + up.z.abs() > 0.1);
+                let position = Vec3::from_array(race.world.position);
+                let target = if cockpit {
+                    position + up * 0.55 + forward * 50.0
+                } else {
+                    position + up * 0.6
+                };
+                let projected = vp.project_point3(target);
+                assert!(projected.x.abs() < 0.001);
+                assert!((projected.y - if cockpit { 0.3 } else { 0.0 }).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn camera_and_car_follow_the_full_frame_through_a_loop() {
+        use stunts_rs::{car::Car, drivetrain, scene::Scene, track::Track};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        let car = Car::parse(include_bytes!("../../../../stunts_dos/CARPMIN.RES")).unwrap();
+        let mut bytes = [0; 1802];
+        bytes[15 * 30 + 15] = 0x40;
+        let track = Track::parse(&bytes).unwrap();
+        let scene = Scene::load(&root, &track).unwrap();
+        let mut world = World::new(&car, &track).unwrap();
+        world.position = [918.0, 0.7, 899.0];
+        world.heading = std::f32::consts::PI;
+        let speed = (45.0 / 0.44704 * 256.0) as u16;
+        world.state.set_word(drivetrain::SPEED, speed);
+        world.state.set_word(drivetrain::SPEED2, speed);
+        let mut inverted = false;
+        for _ in 0..160 {
+            world.tick_scene(&car, &track, &scene, 1).unwrap();
+            if let Some((forward, up)) = world.road_frame() {
+                let (vp, model) = camera(&world, 1.6);
+                assert!(vp.is_finite() && model.is_finite());
+                assert!(model.transform_vector3(Vec3::Y).dot(Vec3::from_array(up)) > 0.999);
+                assert!(
+                    model
+                        .transform_vector3(-Vec3::Z)
+                        .dot(Vec3::from_array(forward))
+                        > 0.999
+                );
+                let point = vp.project_point3(Vec3::from_array(world.position));
+                assert!(point.x.abs() < 0.001 && point.z > 0.0 && point.z < 1.0);
+                let (driver, _) = camera_view(&world, 4.0 / 3.0, true);
+                assert!(driver.is_finite());
+                let ahead = Vec3::from_array(world.position)
+                    + Vec3::from_array(forward) * 50.0
+                    + Vec3::from_array(up) * 0.55;
+                let projected = driver.project_point3(ahead);
+                assert!(projected.x.abs() < 0.001 && (projected.y - 0.3).abs() < 0.001);
+                inverted |= up[1] < -0.9;
+            }
+        }
+        assert!(inverted);
     }
 }
 
