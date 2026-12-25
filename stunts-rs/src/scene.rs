@@ -95,6 +95,7 @@ pub struct Scene {
     pub triangles: Vec<Triangle>,
     buckets: Vec<Vec<usize>>,
     stunt_normals: Vec<Option<[[f32; 3]; 3]>>,
+    loop_faces: Vec<bool>,
     corkscrews: Vec<([f32; 3], [f32; 3], [f32; 3])>,
 }
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +151,7 @@ impl Scene {
             triangles: Vec::new(),
             buckets: vec![Vec::new(); 900],
             stunt_normals: Vec::new(),
+            loop_faces: Vec::new(),
             corkscrews: Vec::new(),
         };
         for y in 0..30 {
@@ -328,13 +330,17 @@ impl Scene {
             shape_id(meta.shape).as_ref(),
             Some(b"loop" | b"loo1" | b"vcor" | b"lco0" | b"lco1" | b"rco0" | b"rco1")
         ) {
-            self.refine_stunt(first);
+            self.refine_stunt(
+                first,
+                matches!(shape_id(meta.shape).as_ref(), Some(b"loop" | b"loo1")),
+            );
         }
     }
 
-    fn refine_stunt(&mut self, first: usize) {
+    fn refine_stunt(&mut self, first: usize, prefer_rising: bool) {
         let source: Vec<_> = self.triangles.drain(first..).collect();
         self.stunt_normals.resize(first, None);
+        self.loop_faces.resize(first, false);
         let face_normals: Vec<_> = source
             .iter()
             .map(|t| {
@@ -348,6 +354,7 @@ impl Scene {
             if t.surface == 0 {
                 self.triangles.push(t.clone());
                 self.stunt_normals.push(None);
+                self.loop_faces.push(false);
                 continue;
             }
             let normals = t.points.map(|point| {
@@ -389,6 +396,7 @@ impl Scene {
                             ..t.clone()
                         });
                         self.stunt_normals.push(Some(samples.map(|s| s.1)));
+                        self.loop_faces.push(prefer_rising);
                     };
                     emit([a, b, c]);
                     if i + j + 1 < N {
@@ -405,6 +413,7 @@ impl Scene {
         &self,
         point: [f32; 3],
         up: [f32; 3],
+        forward: [f32; 3],
         reach: f32,
     ) -> Option<RoadContact> {
         let mut best = reach * reach;
@@ -447,12 +456,24 @@ impl Scene {
                 continue;
             }
             let distance = v::sub(point, p);
+            if v::dot(distance, distance) > reach * reach {
+                continue;
+            }
             let sideways = v::sub(distance, v::mul(normal, v::dot(distance, normal)));
             if v::dot(sideways, sideways) > 0.02 {
                 continue;
             }
             // Prefer the ribbon over coincident ground at entrances and exits.
-            let score = v::dot(distance, distance)
+            // At a ramp/loop entrance the rising road overlaps its flat apron.
+            // The upper surface within wheel reach must win over that apron;
+            // pure nearest-distance selection keeps the car on the floor below.
+            let rise = if self.loop_faces.get(i) == Some(&true) && v::dot(normal, forward) < -0.001
+            {
+                v::dot(v::sub(p, point), up).max(0.0)
+            } else {
+                0.0
+            };
+            let score = v::dot(distance, distance) - 2.0 * reach * rise
                 + if smooth.is_some() {
                     0.0
                 } else {
@@ -501,6 +522,7 @@ impl Scene {
 
     fn index(&mut self) {
         self.stunt_normals.resize(self.triangles.len(), None);
+        self.loop_faces.resize(self.triangles.len(), false);
         for (i, t) in self.triangles.iter().enumerate() {
             let minx = t.points.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
             let maxx = t
@@ -597,10 +619,6 @@ impl Scene {
             ];
             for &i in &candidates {
                 let t = &self.triangles[i];
-                // Stunt road faces are support surfaces, including vertical ones.
-                if self.stunt_normals.get(i).is_some_and(|n| n.is_some()) {
-                    continue;
-                }
                 if !t.solid {
                     continue;
                 }
@@ -610,6 +628,70 @@ impl Scene {
                 }
                 if segment_triangle(a, b, t.points) {
                     return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Sweep a body-sized lattice in the car's local frame, in all three axes.
+    /// A road is exempt only while it actually supports the upright side of
+    /// this car. Airborne cars must collide with loop/tube faces like any wall.
+    pub(crate) fn stunt_obstructed(
+        &self,
+        from: [f32; 3],
+        to: [f32; 3],
+        forward: [f32; 3],
+        up: [f32; 3],
+        supported: bool,
+    ) -> bool {
+        if v::dot(v::sub(to, from), v::sub(to, from)) < 1e-10 {
+            return false;
+        }
+        let right = v::unit(v::cross(forward, up));
+        let candidates = self.nearby((from[0] + to[0]) * 0.5, (from[2] + to[2]) * 0.5, 1);
+        for i in candidates {
+            let t = &self.triangles[i];
+            if !t.solid {
+                continue;
+            }
+            if (0..3).any(|axis| {
+                let min = t
+                    .points
+                    .iter()
+                    .map(|p| p[axis])
+                    .fold(f32::INFINITY, f32::min);
+                let max = t
+                    .points
+                    .iter()
+                    .map(|p| p[axis])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                max < from[axis].min(to[axis]) - 2.0 || min > from[axis].max(to[axis]) + 2.0
+            }) {
+                continue;
+            }
+            let mut normal = v::unit(v::cross(
+                v::sub(t.points[1], t.points[0]),
+                v::sub(t.points[2], t.points[0]),
+            ));
+            if v::dot(normal, up) < 0.0 {
+                normal = v::mul(normal, -1.0);
+            }
+            let drivable = t.surface != 0 || t.appearance == Appearance::Grass;
+            if supported && drivable && v::dot(normal, up) > 0.5 {
+                continue;
+            }
+            for side in [-0.7, 0.0, 0.7] {
+                for height in [-0.25, 0.15, 0.55] {
+                    for length in [-1.2, 0.0, 1.2] {
+                        let offset = v::add(
+                            v::mul(right, side),
+                            v::add(v::mul(up, height), v::mul(forward, length)),
+                        );
+                        if segment_triangle(v::add(from, offset), v::add(to, offset), t.points) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -655,6 +737,61 @@ fn segment_triangle(a: [f32; 3], b: [f32; 3], t: [[f32; 3]; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stunt_sweeps_block_airborne_road_walls_and_vertical_impacts() {
+        let wall = Triangle {
+            points: [[20.0, 0.0, 0.0], [20.0, 60.0, 0.0], [20.0, 0.0, 60.0]],
+            color: 0,
+            appearance: Appearance::Asphalt,
+            surface: 1,
+            solid: true,
+        };
+        let mut scene = Scene {
+            triangles: vec![wall],
+            buckets: vec![vec![]; 900],
+            stunt_normals: vec![Some([[1.0, 0.0, 0.0]; 3])],
+            loop_faces: vec![false],
+            corkscrews: vec![],
+        };
+        scene.index();
+        assert!(scene.obstructed([10.0, 10.0, 10.0], [30.0, 10.0, 10.0]));
+        for supported in [false, true] {
+            assert!(scene.stunt_obstructed(
+                [10.0, 10.0, 10.0],
+                [30.0, 10.0, 10.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                supported
+            ));
+        }
+        // Travelling along a vertical support is valid; crossing it while in
+        // the air must still hit, even when it aligns with the car's up axis.
+        assert!(!scene.stunt_obstructed(
+            [20.7, 10.0, 10.0],
+            [20.7, 10.0, 15.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            true
+        ));
+        assert!(scene.stunt_obstructed(
+            [25.0, 10.0, 10.0],
+            [15.0, 10.0, 10.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            false
+        ));
+        scene.triangles[0].points = [[0.0, 20.0, 0.0], [60.0, 20.0, 0.0], [0.0, 20.0, 60.0]];
+        scene.buckets.iter_mut().for_each(Vec::clear);
+        scene.index();
+        assert!(scene.stunt_obstructed(
+            [10.0, 10.0, 10.0],
+            [10.0, 30.0, 10.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
+            false
+        ));
+    }
+
     #[test]
     fn stunt_meshes_have_finite_refined_geometry_and_unit_contact_normals() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
@@ -791,6 +928,7 @@ mod tests {
             triangles: vec![],
             buckets: vec![vec![]; 900],
             stunt_normals: vec![],
+            loop_faces: vec![],
             corkscrews: vec![],
         };
         for height in [0.0, 10.0] {

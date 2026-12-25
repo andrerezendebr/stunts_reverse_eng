@@ -317,7 +317,7 @@ impl World {
         if self.stunt_frame.is_none() {
             let foot = v::sub(self.position, v::mul(frame.up, 0.7));
             if !scene
-                .road_contact(foot, frame.up, 0.6)
+                .road_contact(foot, frame.up, frame.forward, 0.6)
                 .is_some_and(|h| h.stunt)
             {
                 return false;
@@ -336,7 +336,7 @@ impl World {
                 velocity[1] -= 9.81 * dt;
                 self.position = v::add(self.position, v::mul(velocity, dt));
                 let foot = v::sub(self.position, v::mul(frame.up, 0.7));
-                if let Some(hit) = scene.road_contact(foot, [0.0, 1.0, 0.0], 0.3) {
+                if let Some(hit) = scene.road_contact(foot, [0.0, 1.0, 0.0], velocity, 0.3) {
                     if v::dot(velocity, hit.normal) < 0.0
                         && v::dot(v::sub(self.position, hit.point), hit.normal) > 0.2
                     {
@@ -369,7 +369,7 @@ impl World {
                 ));
                 let predicted = v::add(self.position, v::mul(frame.forward, speed * dt));
                 let foot = v::sub(predicted, v::mul(frame.up, 0.7));
-                if let Some(hit) = scene.road_contact(foot, frame.up, 0.8) {
+                if let Some(hit) = scene.road_contact(foot, frame.up, frame.forward, 0.8) {
                     let forward = v::tangent(frame.forward, hit.normal);
                     let curvature = v::dot(v::sub(forward, frame.forward), hit.normal)
                         / (speed * dt).max(0.001);
@@ -391,11 +391,19 @@ impl World {
                     frame.airborne = Some(v::mul(frame.forward, speed));
                 }
             }
-            if scene.obstructed(previous, self.position) {
+            if scene.stunt_obstructed(
+                previous,
+                self.position,
+                frame.forward,
+                frame.up,
+                frame.airborne.is_none(),
+            ) {
                 self.position = previous;
                 self.collisions += 1;
                 speed = 0.0;
-                frame.airborne = None;
+                if frame.airborne.is_some() {
+                    frame.airborne = Some([0.0; 3]);
+                }
                 break;
             }
             let travel = v::sub(self.position, previous);
@@ -517,6 +525,83 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn centered_approach_climbs_the_loop_instead_of_taking_the_floor_under_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        let car = Car::parse(include_bytes!("../../stunts_dos/CARPMIN.RES")).unwrap();
+        let mut bytes = [0; 1802];
+        bytes[15 * 30 + 15] = 0x40;
+        let track = Track::parse(&bytes).unwrap();
+        let scene = Scene::load(&root, &track).unwrap();
+        let mut world = World::new(&car, &track).unwrap();
+        world.position = [930.0, 0.7, 842.0];
+        world.heading = std::f32::consts::PI;
+        let raw = (45.0 / 0.44704 * 256.0) as u16;
+        world.state.set_word(drivetrain::SPEED, raw);
+        world.state.set_word(drivetrain::SPEED2, raw);
+        let mut inverted = false;
+        for _ in 0..220 {
+            world.tick_scene(&car, &track, &scene, 1).unwrap();
+            assert_eq!(
+                world.collisions, 0,
+                "centered entry hit at {:?}",
+                world.position
+            );
+            inverted |= world.stunt_frame.is_some_and(|f| f.up[1] < -0.9);
+            if inverted && world.stunt_frame.is_none() {
+                break;
+            }
+        }
+        assert!(inverted, "car stayed below the loop: {:?}", world.position);
+    }
+
+    #[test]
+    fn airborne_car_stops_before_crossing_an_original_loop_face() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
+        let car = Car::parse(include_bytes!("../../stunts_dos/CARPMIN.RES")).unwrap();
+        let mut bytes = [0; 1802];
+        bytes[15 * 30 + 15] = 0x40;
+        let track = Track::parse(&bytes).unwrap();
+        let scene = Scene::load(&root, &track).unwrap();
+        let face = scene
+            .triangles
+            .iter()
+            .find(|t| {
+                let n = v::unit(v::cross(
+                    v::sub(t.points[1], t.points[0]),
+                    v::sub(t.points[2], t.points[0]),
+                ));
+                t.solid
+                    && t.surface != 0
+                    && n[1].abs() < 0.1
+                    && t.points.iter().all(|p| p[1] > 15.0)
+            })
+            .unwrap();
+        let center = v::mul(
+            v::add(face.points[0], v::add(face.points[1], face.points[2])),
+            1.0 / 3.0,
+        );
+        let normal = v::unit(v::cross(
+            v::sub(face.points[1], face.points[0]),
+            v::sub(face.points[2], face.points[0]),
+        ));
+        let mut world = World::new(&car, &track).unwrap();
+        world.position = v::add(center, v::mul(normal, 3.0));
+        world.stunt_frame = Some(StuntFrame {
+            forward: v::tangent(v::mul(normal, -1.0), [0.0, 1.0, 0.0]),
+            up: [0.0, 1.0, 0.0],
+            airborne: Some(v::mul(normal, -80.0)),
+        });
+        assert!(world.advance_stunt(&scene, 80.0, 0.0));
+        assert!(world.collisions > 0);
+        assert!(
+            v::dot(v::sub(world.position, center), normal) > 0.1,
+            "car crossed loop face: {:?}",
+            world.position
+        );
+        assert_eq!(world.state.word(drivetrain::SPEED2), 0);
+    }
+
     #[test]
     fn slow_car_loses_contact_at_the_top_of_a_loop() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stunts_dos");
